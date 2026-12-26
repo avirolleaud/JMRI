@@ -120,6 +120,16 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     static String[] modeNames = null;
     static int[] modeValues = null;
 
+    private static final int NO_OUTPUT = -1;
+
+    // Output (0 or 1) switched on by the last ON sent and not yet switched off.
+    @GuardedBy("this")
+    private int energisedOutput = NO_OUTPUT;
+
+    // Set while an earlier OFF goes out and the one waited for is still queued.
+    @GuardedBy("this")
+    private boolean olderOffInFlight = false;
+
     @GuardedBy("this")
     protected int _mThrown = jmri.Turnout.THROWN;
     @GuardedBy("this")
@@ -249,6 +259,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
             // directed replies, which lets the traffic controller move on
             // to the next message without waiting.
             //msg.setBroadcastReply();
+            rememberEnergisedOutput(msg);
             tc.sendXNetMessage(msg, null);
             sendOffMessage();
         } else {
@@ -333,23 +344,31 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         if (internalState == OFFSENT) {
             if (l.isOkMessage() && !l.isUnsolicited()) {
                 /* the command was successfully received */
-                synchronized (this) {
-                    // for mode ONESENSOR or TWOSENSOR CommandedState not set KnownState
-                    if ( ! (getFeedbackMode() == ONESENSOR || getFeedbackMode() == TWOSENSOR)) {
-                        newKnownState(getCommandedState());
-                    }
+                if (olderOffInFlight) {
+                    // this reply is for an earlier OFF, ours is not sent yet
+                    olderOffInFlight = false;
+                    return;
                 }
+                synchronized (this) {
+                    setKnownStateFromCommand();
+                }
+                energisedOutput = NO_OUTPUT;
                 sendQueuedMessage();
                 return;
-            } else if (l.isRetransmittableErrorMsg()) {
-                return; // don't do anything, the Traffic
-                // Controller is handling retransmitting
-                // this one.
             } else {
                 /* Default Behavior: If anything other than an OK message
-                 is received, Send another OFF message. */
+                 is received, Send another OFF message. This includes
+                 "command station busy" and the other retransmittable errors:
+                 the traffic controller does not retransmit high priority
+                 messages. */
                 log.debug("Message is not OK message. Message received was: {}", l);
                 sendOffMessage();
+                if (!commandedStateMatchesOutput()) {
+                    // A newer command is waiting. This reply is about the
+                    // previous one, and applying it would overwrite the
+                    // commanded state.
+                    return;
+                }
             }
         }
 
@@ -380,10 +399,14 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         // we want to verify this is the last message we sent
         // so use == not .equals
         if(lastMsg!=null && l == lastMsg.msg){
+            olderOffInFlight = false;
             //if this is the last message we sent, set the state appropriately
             internalState = lastMsg.getState();
             // and set lastMsg to null
             lastMsg = null;
+        } else if (lastMsg != null && internalState == OFFSENT) {
+            // an earlier OFF is going out, ours is still queued behind it
+            olderOffInFlight = true;
         }
     }
 
@@ -408,6 +431,22 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         if (internalState == OFFSENT) {
             sendOffMessage();
         }
+    }
+
+    // Report the commanded state as known, unless it is that of a newer command
+    // which has not been sent yet.
+    private void setKnownStateFromCommand() {
+        // for mode ONESENSOR or TWOSENSOR CommandedState not set KnownState
+        if (commandedStateMatchesOutput()
+                && !(getFeedbackMode() == ONESENSOR || getFeedbackMode() == TWOSENSOR)) {
+            newKnownState(getCommandedState());
+        }
+    }
+
+    // False while the commanded state is not that of the output switched on.
+    private boolean commandedStateMatchesOutput() {
+        return energisedOutput == NO_OUTPUT
+                || getCommandedState() == (energisedOutput == 0 ? _mClosed : _mThrown);
     }
 
     /**
@@ -618,19 +657,27 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         XNetMessage msg = getOffMessage();
         lastMsg = new RequestMessage(msg,OFFSENT,this);
         this.internalState = OFFSENT;
-        // for mode ONESENSOR or TWOSENSOR CommandedState not set KnownState
-        if ( ! (getFeedbackMode() == ONESENSOR || getFeedbackMode() == TWOSENSOR)) {
-            newKnownState(getCommandedState());
-        }
-        // Then send the message.
+        // Send before reporting the known state: a listener on it may send
+        // another OFF, which must be queued after this one.
         tc.sendHighPriorityXNetMessage(msg, this);
+        setKnownStateFromCommand();
     }
 
     protected synchronized XNetMessage getOffMessage(){
-        return ( XNetMessage.getTurnoutCommandMsg(mNumber,
-                getCommandedState() == _mClosed,
-                getCommandedState() == _mThrown,
-                false) );
+        boolean close = getCommandedState() == _mClosed;
+        boolean thrown = getCommandedState() == _mThrown;
+        // The commanded state may have changed since the ON was sent, with the
+        // new command still queued. Switch off the output we switched on.
+        if (energisedOutput != NO_OUTPUT) {
+            close = energisedOutput == 0;
+            thrown = energisedOutput == 1;
+        }
+        return XNetMessage.getTurnoutCommandMsg(mNumber, close, thrown, false);
+    }
+
+    // Remember which of the two outputs an ON message switches on.
+    private void rememberEnergisedOutput(XNetMessage on) {
+        energisedOutput = on.getElement(2) & 0x01;
     }
 
     /**
@@ -743,6 +790,9 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         // to the required state.
         if (lastMsg != null) {
             log.debug("sending message to traffic controller");
+            if (lastMsg.getState() == COMMANDSENT) {
+                rememberEnergisedOutput(lastMsg.getMsg());
+            }
             if(lastMsg.listener!=null) {
                 internalState = QUEUEDMESSAGE;
             } else {
