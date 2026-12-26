@@ -3,9 +3,11 @@ package jmri.jmrix.lenz;
 import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.Queue;
+import java.util.TimerTask;
 import jmri.implementation.AbstractTurnout;
 import javax.annotation.concurrent.GuardedBy;
 import jmri.util.ThreadingUtil;
+import jmri.util.TimerUtil;
 
 /**
  * Extend jmri.AbstractTurnout for XNet layouts
@@ -137,6 +139,20 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     // Set while an earlier OFF goes out and the one waited for is still queued.
     @GuardedBy("this")
     private boolean olderOffInFlight = false;
+
+    // On a serial connection a broadcast can be taken for the reply we are
+    // waiting for. Neither a reply nor a timeout reaches the turnout then.
+    private static final int WATCHDOG_INTERVAL = 7000;
+    // Intervals after which we stop waiting even if the traffic controller is busy.
+    private static final int WATCHDOG_MAX_INTERVALS = 3;
+
+    private int watchdogInterval = WATCHDOG_INTERVAL;
+    @GuardedBy("this")
+    private TimerTask watchdogTask;
+    @GuardedBy("this")
+    private int watchdogGeneration = 0;
+    @GuardedBy("this")
+    private int watchdogIntervals = 0;
 
     @GuardedBy("this")
     protected int _mThrown = jmri.Turnout.THROWN;
@@ -412,10 +428,56 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
             internalState = lastMsg.getState();
             // and set lastMsg to null
             lastMsg = null;
+            // the command has been handed over, wait for its reply
+            if (internalState == COMMANDSENT || internalState == OFFSENT) {
+                stopWatchdog();
+                watchdogIntervals = 0;
+                startWatchdog();
+            }
         } else if (lastMsg != null && internalState == OFFSENT) {
             // an earlier OFF is going out, ours is still queued behind it
             olderOffInFlight = true;
         }
+    }
+
+    private synchronized void startWatchdog() {
+        int generation = watchdogGeneration;
+        watchdogTask = TimerUtil.scheduleOnGUIThread(new TimerTask() {
+            @Override
+            public void run() {
+                watchdogExpired(generation);
+            }
+        }, watchdogInterval);
+    }
+
+    private synchronized void stopWatchdog() {
+        watchdogGeneration++;
+        if (watchdogTask != null) {
+            watchdogTask.cancel();
+            watchdogTask = null;
+        }
+    }
+
+    private synchronized void watchdogExpired(int generation) {
+        if (generation != watchdogGeneration
+                || (internalState != COMMANDSENT && internalState != OFFSENT)) {
+            return;
+        }
+        if (!tc.isAtRest() && ++watchdogIntervals < WATCHDOG_MAX_INTERVALS) {
+            // the reply may still be coming, or the message is not out yet
+            startWatchdog();
+            return;
+        }
+        handleLostReply();
+        // subclasses which do not wait for a reply to the OFF are idle now
+        if (internalState == IDLE) {
+            sendQueuedMessage();
+        }
+    }
+
+    // for tests
+    void setWatchdogInterval(int milliseconds) {
+        watchdogInterval = milliseconds;
     }
 
     /**
@@ -688,6 +750,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
             log.debug("Sending off message for turnout {} commanded state={}", mNumber, getCommandedState());
             log.debug("Current Thread ID: {} Thread Name {}", java.lang.Thread.currentThread().getId(), java.lang.Thread.currentThread().getName());
         }
+        stopWatchdog(); // restarted when this OFF is handed over
         XNetMessage msg = getOffMessage();
         lastMsg = new RequestMessage(msg,OFFSENT,this);
         this.internalState = OFFSENT;
@@ -751,6 +814,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     
     @Override
     public void dispose() {
+        stopWatchdog();
         this.removePropertyChangeListener(_stateListener);
         super.dispose();
     }
@@ -819,6 +883,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
      * Send message from queue.
      */
     protected synchronized void sendQueuedMessage() {
+        stopWatchdog();
 
         lastMsg = null;
         // check to see if the queue has a message in it, and if it does,

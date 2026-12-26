@@ -155,7 +155,8 @@ public class Z21XNetTurnout extends XNetTurnout {
             log.debug("Current Thread ID: {} Thread Name {}", java.lang.Thread.currentThread().getId(), java.lang.Thread.currentThread().getName());
         }
         XNetMessage msg = getOffMessage(state == _mThrown);
-        if (getFeedbackMode() != ONESENSOR && getFeedbackMode() != TWOSENSOR) {
+        if (!isCommandUnconfirmed()
+                && getFeedbackMode() != ONESENSOR && getFeedbackMode() != TWOSENSOR) {
             newKnownState(getCommandedState());
         }
         internalState = IDLE;
