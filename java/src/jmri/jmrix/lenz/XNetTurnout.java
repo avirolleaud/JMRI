@@ -5,6 +5,7 @@ import java.util.LinkedList;
 import java.util.Queue;
 import jmri.implementation.AbstractTurnout;
 import javax.annotation.concurrent.GuardedBy;
+import jmri.util.ThreadingUtil;
 
 /**
  * Extend jmri.AbstractTurnout for XNet layouts
@@ -390,9 +391,20 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
      * Handle a timeout notification.
      */
     @Override
-    public synchronized void notifyTimeout(XNetMessage msg) {
+    public void notifyTimeout(XNetMessage msg) {
         log.debug("Notified of timeout on message {}", msg);
-        // If we're in the OFFSENT state, we need to send another OFF message.
+        // We are on the transmit thread here. Continue on the layout thread:
+        // that is behind the echo of the message which timed out, which may
+        // still be waiting to be delivered, and it keeps KnownState listeners
+        // away from the transmit thread.
+        ThreadingUtil.runOnLayoutEventually(this::handleLostReply);
+    }
+
+    /**
+     * The reply to the OFF never arrived. The command station repeats an
+     * accessory command until it gets the OFF, so send it again.
+     */
+    private synchronized void handleLostReply() {
         if (internalState == OFFSENT) {
             sendOffMessage();
         }

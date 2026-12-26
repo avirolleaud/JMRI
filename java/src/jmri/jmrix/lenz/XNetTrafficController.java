@@ -152,13 +152,19 @@ public abstract class XNetTrafficController extends AbstractMRTrafficController 
         highPriorityQueue.add(m);
     }
 
+    // Last high priority message and its sender, for handleTimeout().
+    // Only used by the transmit thread.
+    private XNetMessage lastHighPriorityMessage;
+    private XNetListener lastHighPriorityListener;
+
     @Override
     protected AbstractMRMessage pollMessage() {
         try {
             if (highPriorityQueue.peek() == null) {
                 return null;
             } else {
-                return highPriorityQueue.take();
+                lastHighPriorityMessage = highPriorityQueue.take();
+                return lastHighPriorityMessage;
             }
         } catch (java.lang.InterruptedException ie) {
             log.error("Interrupted while removing High Priority Message from Queue");
@@ -172,7 +178,8 @@ public abstract class XNetTrafficController extends AbstractMRTrafficController 
             if (highPriorityListeners.peek() == null) {
                 return null;
             } else {
-                return highPriorityListeners.take();
+                lastHighPriorityListener = highPriorityListeners.take();
+                return lastHighPriorityListener;
             }
         } catch (java.lang.InterruptedException ie) {
             log.error("Interrupted while removing High Priority Message Listener from Queue");
@@ -274,8 +281,13 @@ public abstract class XNetTrafficController extends AbstractMRTrafficController 
     @Override
     protected void handleTimeout(AbstractMRMessage msg, AbstractMRListener l) {
         super.handleTimeout(msg, l);
-        if (l != null) {
-            ((XNetListener) l).notifyTimeout((XNetMessage) msg);
+        AbstractMRListener sender = l;
+        // the transmit loop passes no listener for a polled (high priority) message
+        if (sender == null && msg == lastHighPriorityMessage) {
+            sender = lastHighPriorityListener;
+        }
+        if (sender != null) {
+            ((XNetListener) sender).notifyTimeout((XNetMessage) msg);
         }
     }
 
