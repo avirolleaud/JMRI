@@ -27,7 +27,9 @@ public class EliteXNetTurnout extends jmri.jmrix.lenz.XNetTurnout {
         // in the same manner, and does not handle feedback properly
         // Set the known state to the command state and send the next
         // queued message.
-        newKnownState(getCommandedState());
+        if (!isCommandUnconfirmed()) {
+            newKnownState(getCommandedState());
+        }
         sendQueuedMessage();
     }
 

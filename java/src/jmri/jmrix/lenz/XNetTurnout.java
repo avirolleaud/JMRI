@@ -126,6 +126,14 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     @GuardedBy("this")
     private int energisedOutput = NO_OUTPUT;
 
+    // Set when the OFF follows a command which got no reply.
+    @GuardedBy("this")
+    private boolean commandUnconfirmed = false;
+
+    // Set when the reply to the last command never arrived, until the next one.
+    @GuardedBy("this")
+    private boolean commandLost = false;
+
     // Set while an earlier OFF goes out and the one waited for is still queued.
     @GuardedBy("this")
     private boolean olderOffInFlight = false;
@@ -424,20 +432,40 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     }
 
     /**
-     * The reply to the OFF never arrived. The command station repeats an
-     * accessory command until it gets the OFF, so send it again.
+     * The reply to the last message never arrived. The command station repeats
+     * an accessory command until it gets the OFF, so send one.
      */
     private synchronized void handleLostReply() {
-        if (internalState == OFFSENT) {
+        if (internalState == COMMANDSENT) {
+            log.warn("Turnout {}: no reply to the command, sending OFF", getSystemName());
+            // the turnout may or may not have moved
+            commandUnconfirmed = true;
+            commandLost = true;
+            // an earlier command may have set the one which was lost
+            if (getFeedbackMode() != ONESENSOR && getFeedbackMode() != TWOSENSOR) {
+                newKnownState(INCONSISTENT);
+            }
+            sendOffMessage();
+        } else if (internalState == OFFSENT) {
             sendOffMessage();
         }
     }
 
-    // Report the commanded state as known, unless it is that of a newer command
-    // which has not been sent yet.
+    /**
+     * Check whether the command being switched off was never acknowledged, in
+     * which case the commanded state must not be reported as known.
+     *
+     * @return true if the reply to the command never arrived
+     */
+    protected synchronized boolean isCommandUnconfirmed() {
+        return commandUnconfirmed;
+    }
+
+    // Report the commanded state as known, unless the command was not confirmed
+    // or a newer one, for the other output, has not been sent yet.
     private void setKnownStateFromCommand() {
         // for mode ONESENSOR or TWOSENSOR CommandedState not set KnownState
-        if (commandedStateMatchesOutput()
+        if (!commandUnconfirmed && commandedStateMatchesOutput()
                 && !(getFeedbackMode() == ONESENSOR || getFeedbackMode() == TWOSENSOR)) {
             newKnownState(getCommandedState());
         }
@@ -595,9 +623,15 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
                             break;
                         default: return;
                     }
-                    parseFeedbackMessage(l);
-                    // We need to tell the turnout to shut off the output.
-                    sendOffMessage();
+                    // We need to tell the turnout to shut off the output,
+                    // unless this says nothing about a command which got
+                    // no reply: that one has had its OFF, and another
+                    // would report the commanded state as known.
+                    if (parseFeedbackMessage(l) || !commandLost) {
+                        sendOffMessage();
+                    } else if (internalState != OFFSENT) {
+                        sendQueuedMessage();
+                    }
                 });
             }
         }
@@ -678,6 +712,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
     // Remember which of the two outputs an ON message switches on.
     private void rememberEnergisedOutput(XNetMessage on) {
         energisedOutput = on.getElement(2) & 0x01;
+        commandLost = false;
     }
 
     /**
@@ -702,7 +737,11 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
                 // does not equal the known state, and the command repeat the
                 // last command
                 if (getCommandedState() != getKnownState()) {
-                    forwardCommandChangeToLayout(getCommandedState());
+                    // but never one which got no reply: the turnout could
+                    // move long after it was asked to
+                    if (!commandLost) {
+                        forwardCommandChangeToLayout(getCommandedState());
+                    }
                 } else {
                     sendQueuedMessage();
                 }
@@ -788,6 +827,7 @@ public class XNetTurnout extends AbstractTurnout implements XNetListener {
         // if the queue is not empty, remove the first message
         // from the queue, send the message, and set the state machine
         // to the required state.
+        commandUnconfirmed = false;
         if (lastMsg != null) {
             log.debug("sending message to traffic controller");
             if (lastMsg.getState() == COMMANDSENT) {

@@ -23,7 +23,9 @@ public class ZTC611XNetTurnout extends jmri.jmrix.lenz.XNetTurnout {
         // instead of waiting for the time to expire.
         // so set the known state to the commanded state, and send
         // the next queued message.
-        newKnownState(getCommandedState());
+        if (!isCommandUnconfirmed()) {
+            newKnownState(getCommandedState());
+        }
         sendQueuedMessage();
     }
 

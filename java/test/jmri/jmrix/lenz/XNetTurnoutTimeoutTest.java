@@ -60,6 +60,43 @@ public class XNetTurnoutTimeoutTest {
     }
 
     @Test
+    public void testOffSentWhenCommandReplyIsLost() {
+        t.setCommandedState(Turnout.CLOSED);
+        expect(CLOSED_ON);
+        // no reply
+        expect(CLOSED_OFF);
+        assertEquals(Turnout.INCONSISTENT, t.getKnownState(), "command not confirmed");
+        reply(OK);
+        JUnitUtil.waitFor(() -> tc.isAtRest(), "reply handled");
+        // the command is not sent again when the status of the turnout
+        // comes back as unknown
+        t.message(new XNetReply("42 05 00 47"));
+        // the turnout is usable again
+        t.setCommandedState(Turnout.THROWN);
+        expect(THROWN_ON);
+        reply(OK);
+        expect(THROWN_OFF);
+        reply(OK);
+        expect(THROWN_OFF);
+        reply(OK);
+        JUnitUtil.waitFor(() -> t.getKnownState() == Turnout.THROWN, "known state");
+    }
+
+    @Test
+    public void testExactModeKnownStateNotClaimedAfterLostCommand() {
+        t.setFeedbackMode(Turnout.EXACT);
+        t.setCommandedState(Turnout.CLOSED);
+        expect(CLOSED_ON);
+        // no reply
+        expect(CLOSED_OFF);
+        reply(OK);
+        JUnitUtil.waitFor(() -> tc.isAtRest(), "reply handled");
+        // the status of the turnout comes back as unknown
+        t.message(new XNetReply("42 05 00 47"));
+        assertEquals(Turnout.INCONSISTENT, t.getKnownState(), "command not confirmed");
+    }
+
+    @Test
     public void testOffRepeatedWhenCommandStationIsBusy() {
         t.setCommandedState(Turnout.CLOSED);
         expect(CLOSED_ON);
@@ -158,6 +195,21 @@ public class XNetTurnoutTimeoutTest {
         reply(OK);
         JUnitUtil.waitFor(() -> t.internalState == XNetTurnout.IDLE, "idle");
         JUnitAppender.assertErrorMessageStartsWith("Automatic Recovery from Error Message");
+    }
+
+    @Test
+    public void testKnownStateNotClaimedWhenReplyToSecondCommandIsLost() {
+        t.setCommandedState(Turnout.THROWN);
+        expect(THROWN_ON);
+        t.setCommandedState(Turnout.CLOSED);
+        reply(OK);
+        expect(THROWN_OFF);
+        reply(OK);
+        expect(CLOSED_ON); // no reply
+        expect(CLOSED_OFF);
+        reply(OK);
+        JUnitUtil.waitFor(() -> t.internalState == XNetTurnout.IDLE, "idle");
+        assertEquals(Turnout.INCONSISTENT, t.getKnownState(), "command not confirmed");
     }
 
     @Test
