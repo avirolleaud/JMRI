@@ -37,6 +37,11 @@ public class ZTC611XNetTurnoutTest extends jmri.jmrix.lenz.XNetTurnoutTest{
         assertEquals(Turnout.THROWN, t.getKnownState());
     }
 
+    @Override
+    protected int expectedOffMessages() {
+        return 0; // We do not send off messages to the ZTC 611
+    }
+
     // Test the XNetTurnout message sequence.
     @Test
     @Override
